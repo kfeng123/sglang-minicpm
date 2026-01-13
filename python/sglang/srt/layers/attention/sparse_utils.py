@@ -4,6 +4,11 @@ import torch.nn.functional as F
 from einops import rearrange, repeat
 from functools import lru_cache
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.flashattention_backend import FlashAttentionMetadata
+
 @lru_cache(maxsize=16)
 def calc_chunks_with_stride(cu_seqlen, chunk_size, kernel_stride):
     """
@@ -16,12 +21,13 @@ def calc_chunks_with_stride(cu_seqlen, chunk_size, kernel_stride):
         filtered_indices (torch.Tensor): Indices used to directly index into the key/value tensors.
         cu_seqlens_compressed (torch.Tensor): Cumulative sequence lengths after compression.
     """
+    #__import__('fpdb').ForkedPdb().set_trace()
     # 1. Compute the length of each sequence
     batch_sizes = cu_seqlen[1:] - cu_seqlen[:-1]
 
     # 2. Compute the start positions of chunks for each sequence (with stride)
     max_seq_len = torch.max(batch_sizes)
-    max_num_chunks_per_seq = (max_seq_len - chunk_size) // kernel_stride + 1
+    max_num_chunks_per_seq = torch.maximum((max_seq_len - chunk_size) // kernel_stride + 1, torch.tensor(0, device=max_seq_len.device))
     chunk_start_offsets = torch.arange(0, max_num_chunks_per_seq * kernel_stride, kernel_stride, device=cu_seqlen.device)
     seq_starts = cu_seqlen[:-1]
     chunk_start_in_seq = seq_starts[:, None] + chunk_start_offsets[None, :]  # [batch_size, max_num_chunks_per_seq]
@@ -323,82 +329,118 @@ def new_get_compress_k(key_states, attention_mask,
                     forward_batch,
                     compress_k: CompressK,
                     compress_k2: CompressK,
+                    metadata: "FlashAttentionMetadata",
                     batch_id = 0):
     # only support batch size 1 for now
-    req_id = forward_batch.req_pool_indices[batch_id]
-    
-    req_to_token_pool = forward_batch.req_to_token_pool
-    past_compress_k1_token_num = req_to_token_pool.compress_k1_len[req_id]
-    past_compress_k2_token_num = req_to_token_pool.compress_k2_len[req_id]
-    
-    token_num = forward_batch.seq_lens_cpu[batch_id].item()
-    
+
     # k1 stride is 16, window is 32
     # k2 stride is 64, windiw is 128
     k1_stride = 16
     k1_l = 32
     k2_stride = 64
     k2_l = 128
-    
+
+    #################### prepare arguments ##############################
+    # TODO in summary, the arguments needed are:
+    # key_cache [-1, head_num, head_size]
+    # metadata.cu_seqlens_q [batch_size + 1]
+    # metadata.cu_seqlens_k [batch_size + 1]
+    # token_table [token_num]: the pre-allocated locs of normal tokens
+    # k1_loc [total_compress_k1_token_num]: the pre-allocated locs of compress k1 tokens
+    # k2_loc [total_compress_k2_token_num]: the pre-allocated locs of compress k2 tokens
+    # theses arguments should be dirrectly passed in
+
+    req_id = forward_batch.req_pool_indices[batch_id]
+    req_to_token_pool = forward_batch.req_to_token_pool
+
     token_to_kv_pool = forward_batch.token_to_kv_pool
     
-    key_cache,_ = token_to_kv_pool.get_kv_buffer(layer.layer_id)
+    key_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
+    key_cache = key_cache.view(-1, layer.tp_k_head_num, layer.head_dim)
+
+    token_table = req_to_token_pool.req_to_token[req_id]
+
+    k1_loc = req_to_token_pool.req_to_sparse_k1_token[req_id]
+    k2_loc = req_to_token_pool.req_to_sparse_k2_token[req_id]
+    ##################### start computation ######################
+
+    # token_nums = history_lens + input_lens
+    token_nums = metadata.cu_seqlens_k[1:] - metadata.cu_seqlens_k[:-1]
+    token_num = token_nums[batch_id]
+
+    input_lens = metadata.cu_seqlens_q[1:] - metadata.cu_seqlens_q[:-1]
+    input_len = input_lens[batch_id]
+
+    history_lens = token_nums - input_lens
+    history_len = history_lens[batch_id]
+
+    # history compressed tokens
+    history_compress_k1_token_nums = torch.maximum((history_lens - k1_l) // k1_stride + 1, torch.tensor(0,device=history_lens.device))
+    history_compress_k2_token_nums = torch.maximum((history_lens - k2_l) // k2_stride + 1, torch.tensor(0,device=history_lens.device))
+    history_compress_k1_token_num = history_compress_k1_token_nums[batch_id]
+    history_compress_k2_token_num = history_compress_k2_token_nums[batch_id]
     
-    # get contiguous key from key cache
-    key_cache = key_cache.view(
-            -1, layer.tp_k_head_num, layer.head_dim
-    )[req_to_token_pool.req_to_token[req_id][:token_num]]
+    # new tokens
+    k1_new_seq_lens = token_nums - history_compress_k1_token_nums * k1_stride
+    k2_new_seq_lens = token_nums - history_compress_k2_token_nums * k2_stride
+    k1_new_seq_len = k1_new_seq_lens[batch_id]
+    k2_new_seq_len = k2_new_seq_lens[batch_id]
+
+    k1_cu_seqlens = torch.tensor([0, k1_new_seq_len], dtype=torch.int32, device=key_cache.device)
+    k2_cu_seqlens = torch.tensor([0, k2_new_seq_len], dtype=torch.int32, device=key_cache.device)
+
+    # new compressed tokens
+    new_compress_k1_token_nums = torch.maximum((k1_new_seq_lens - k1_l) // k1_stride + 1, torch.tensor(0,device=k1_new_seq_lens.device))
+    new_compress_k2_token_nums = torch.maximum((k2_new_seq_lens - k2_l) // k2_stride + 1, torch.tensor(0,device=k2_new_seq_lens.device))
+    new_compress_k1_token_num = new_compress_k1_token_nums[batch_id]
+    new_compress_k2_token_num = new_compress_k2_token_nums[batch_id]
+
+    # cum sum of new compressed tokens
+    cu_new_compress_k1_token_nums = F.pad(torch.cumsum(new_compress_k1_token_nums, dim = 0, dtype=torch.int32), (1,0))
+    cu_new_compress_k2_token_nums = F.pad(torch.cumsum(new_compress_k2_token_nums, dim = 0, dtype=torch.int32), (1,0))
+
+    # total compressed tokens
+    total_compress_k1_token_nums = history_compress_k1_token_nums + new_compress_k1_token_nums
+    total_compress_k2_token_nums = history_compress_k2_token_nums + new_compress_k2_token_nums
+    total_compress_k1_token_num = total_compress_k1_token_nums[batch_id]
+    total_compress_k2_token_num = total_compress_k2_token_nums[batch_id]
+
+
+    k1_index = token_table[(history_compress_k1_token_num * k1_stride):token_num]
+    k2_index = token_table[(history_compress_k2_token_num * k2_stride):token_num]
+
+    sparse_16_loc_one_batch = k1_loc[history_compress_k1_token_num : total_compress_k1_token_num]
+    sparse_64_loc_one_batch = k2_loc[history_compress_k2_token_num : total_compress_k2_token_num]
+
+    k1 = key_cache[k1_index, :, :]
+
+    #__import__('fpdb').ForkedPdb().set_trace()
+    new_compressed_k1, new_compressed_cu_seqlens = compress_k(k1, k1_cu_seqlens)
+    token_to_kv_pool.set_kv_buffer(layer, sparse_16_loc_one_batch, new_compressed_k1, new_compressed_k1, None, None)
     
-    k1 = key_cache[(past_compress_k1_token_num * k1_stride):token_num, :, :]
-    k2 = key_cache[(past_compress_k2_token_num * k2_stride):token_num, :, :]
+    full_compressed_k1 = key_cache[k1_loc[:total_compress_k1_token_num]]
+    full_compressed_cu_seqlens = torch.tensor([0, total_compress_k1_token_num], device=full_compressed_k1.device, dtype=torch.int32)
+
+    k2 = key_cache[k2_index, :, :]
+
+    new_compressed_k2, new_compressed_cu_seqlens2 = compress_k2(k2, k2_cu_seqlens)
+    token_to_kv_pool.set_kv_buffer(layer, sparse_64_loc_one_batch, new_compressed_k2, new_compressed_k2, None, None)
     
-    new_k1_num, new_k2_num = 0, 0
+    full_compressed_k2 = key_cache[k2_loc[:total_compress_k2_token_num]]
+    full_compressed_cu_seqlens2 = torch.tensor([0, total_compress_k2_token_num], device=full_compressed_k2.device, dtype=torch.int32)
     
-    if k1.shape[0] >= k1_l:
-        #__import__('fpdb').ForkedPdb().set_trace()
-    
-        seq_len = k1.shape[0]
-        cu_seqlens = torch.tensor([0, seq_len], dtype=torch.int32, device=k1.device)
-        compressed_k1, compressed_cu_seqlens = self.compress_k(k1, cu_seqlens)
-        new_k1_num = (seq_len - k1_l) // k1_stride + 1
-    
-        sparse_16_loc_one_batch = forward_batch.sparse_16_loc[
-                    torch.sum(forward_batch.token_num_sparse_16_cpu[:batch_id]) 
-                    : torch.sum(forward_batch.token_num_sparse_16_cpu[:batch_id + 1])]
-    
-        token_to_kv_pool.set_kv_buffer(layer, sparse_16_loc_one_batch, compressed_k1, compressed_k1, None, None)
-    
-    if k2.shape[0] >= k2_l:
-        seq_len = k2.shape[0]
-        cu_seqlens = torch.tensor([0, seq_len], dtype=torch.int32, device=k1.device)
-        compressed_k2, compressed_cu_seqlens2 = self.compress_k2(k2, cu_seqlens)
-        new_k2_num = (seq_len - k2_l) // k2_stride + 1
-    
-        sparse_64_loc_one_batch = forward_batch.sparse_64_loc[
-                    torch.sum(forward_batch.token_num_sparse_64_cpu[:batch_id]) 
-                    : torch.sum(forward_batch.token_num_sparse_64_cpu[:batch_id + 1])]
-    
-        token_to_kv_pool.set_kv_buffer(layer, sparse_64_loc_one_batch, compressed_k2, compressed_k2, None, None)
-    
-    compressed_k1, _ = token_to_kv_pool.get_kv_buffer(layer.layer_id)
-    compressed_k1 = compressed_k1[req_to_token_pool.req_to_sparse_16_token[req_id][:req_to_token_pool.compress_k1_len[req_id] + new_k1_num]]
-    compressed_cu_seqlens = torch.tensor([0, compressed_k1.shape[0]], device=compressed_k1.device, dtype=torch.int32)
-    
-    compressed_k2, _ = token_to_kv_pool.get_kv_buffer(layer.layer_id)
-    compressed_k2 = compressed_k2[req_to_token_pool.req_to_sparse_64_token[req_id][:req_to_token_pool.compress_k2_len[req_id] + new_k2_num]]
-    compressed_cu_seqlens2 = torch.tensor([0, compressed_k2.shape[0]], device=compressed_k2.device, dtype=torch.int32)
-    
-    return compressed_k1, compressed_cu_seqlens, compressed_k2, compressed_cu_seqlens2
+    return full_compressed_k1, full_compressed_cu_seqlens, full_compressed_k2, full_compressed_cu_seqlens2
 
 
 def get_compress_k(key_states, attention_mask, 
                     layer,
                     forward_batch,
-                    compress_k: CompressK,
+                    compress_k1: CompressK,
                     compress_k2: CompressK,
+                    metadata: "FlashAttentionMetadata",
                     batch_id = 0):
-        original_results = original_get_compress_k(key_states, attention_mask, layer, forward_batch, batch_id)
-        new_results = new_get_compress_k(key_states, attention_mask, layer, forward_batch, batch_id)
+        original_results = original_get_compress_k(key_states, attention_mask, layer, forward_batch, compress_k1, compress_k2, batch_id)
+        new_results = new_get_compress_k(key_states, attention_mask, layer, forward_batch, compress_k1, compress_k2, metadata, batch_id)
         #__import__('fpdb').ForkedPdb().set_trace()
         if (original_results[0].numel() > 0):
             assert(torch.equal(original_results[0], new_results[0]))
