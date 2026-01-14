@@ -205,13 +205,9 @@ class CompressK(torch.nn.Module):
             cu_seqlens, self.kernel_size, self.kernel_stride
         )
 
-        # Extract filtered key vectors
-        filtered_k = k.index_select(0, filtered_k_indices.view(-1))
-
-        print("filtered_k_indices.shape", filtered_k_indices.shape)
-
         compressed_k = compress_k_triton(
-            filtered_k,
+            k,
+            filtered_k_indices,
             self.kernel_size,
             self.head_num_k,
             self.head_dim
