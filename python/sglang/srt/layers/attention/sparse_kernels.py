@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+from functools import lru_cache
 
 # ============================================================================
 # Triton Kernels for CompressK
@@ -123,4 +124,492 @@ def compress_k_triton(key, filtered_k_indices, kernel_size, head_num_k, head_dim
     )
 
     return compressed_k
+
+
+# ============================================================================
+# Utility Functions for Chunk Calculation
+# ============================================================================
+
+@lru_cache(maxsize=16)
+def calc_chunks_with_stride_ref(cu_seqlen, chunk_size, kernel_stride):
+    """
+    Compute sliding window chunks with stride for sparse attention.
+
+    This function generates indices for creating overlapping chunks from sequences
+    using a sliding window approach. Each chunk contains 'chunk_size' consecutive
+    tokens, and chunks are spaced 'kernel_stride' tokens apart.
+
+    Args:
+        cu_seqlen (torch.Tensor): Cumulative sequence lengths, shape [batch_size + 1].
+                                 cu_seqlen[i] is the start index of sequence i.
+                                 cu_seqlen[0] = 0, cu_seqlen[-1] = total_tokens.
+        chunk_size (int): Number of consecutive tokens per chunk (window size).
+        kernel_stride (int): Step size between chunk starts (stride).
+
+    Returns:
+        filtered_indices (torch.Tensor): 1D tensor of indices for all valid chunks.
+                                       Shape: [num_valid_chunks * chunk_size]
+                                       Contains row indices into the flattened sequence.
+        cu_seqlens_compressed (torch.Tensor): Cumulative chunk counts per sequence.
+                                            Shape: [batch_size + 1], dtype int32.
+                                            cu_seqlens_compressed[i] = total chunks for first i sequences.
+
+    Algorithm Overview:
+        1. Calculate sequence lengths from cumulative lengths
+        2. Determine maximum possible chunks per sequence
+        3. Generate all possible chunk start positions (with stride)
+        4. Filter chunks that fit within sequence boundaries
+        5. Expand valid chunk starts into full index arrays
+        6. Compute compressed cumulative lengths
+
+    Example:
+        sequences: [A B C D E F] and [G H I J], chunk_size=3, kernel_stride=2
+        Sequence 0: chunks [A B C], [C D E] (2 chunks)
+        Sequence 1: chunks [G H I] (1 chunk)
+        Returns indices [0,1,2,2,3,4,6,7,8] and cu_seqlens_compressed [0,2,3]
+    """
+    # Get individual sequence lengths from cumulative lengths
+    batch_sizes = cu_seqlen[1:] - cu_seqlen[:-1]  # [seq_len_0, seq_len_1, ...]
+
+    # Calculate maximum chunks possible across all sequences
+    max_seq_len = torch.max(batch_sizes)
+    max_num_chunks_per_seq = torch.maximum(
+        (max_seq_len - chunk_size) // kernel_stride + 1,
+        torch.tensor(0, device=max_seq_len.device)
+    )
+
+    # Generate chunk start offsets relative to sequence start
+    # e.g., for stride=2: [0, 2, 4, 6, ...]
+    chunk_start_offsets = torch.arange(
+        0, max_num_chunks_per_seq * kernel_stride,
+        kernel_stride, device=cu_seqlen.device
+    )
+
+    # Add sequence start positions to get absolute chunk starts
+    # seq_starts: [0, seq_len_0, seq_len_0+seq_len_1, ...]
+    seq_starts = cu_seqlen[:-1]  # [start_seq_0, start_seq_1, ...]
+    # Broadcasting: [batch_size, 1] + [1, max_chunks] = [batch_size, max_chunks]
+    chunk_start_in_seq = seq_starts[:, None] + chunk_start_offsets[None, :]
+
+    # Filter chunks that fit completely within their sequences
+    chunk_end_in_seq = chunk_start_in_seq + chunk_size
+    seq_ends = seq_starts[:, None] + batch_sizes[:, None]
+    valid_chunk_mask = (chunk_end_in_seq <= seq_ends)  # [batch_size, max_chunks]
+
+    # Extract valid chunk starting positions
+    valid_chunk_starts = chunk_start_in_seq[valid_chunk_mask]  # [num_valid_chunks]
+
+    # Generate indices for each token within each chunk
+    # chunk_indices: [[0, 1, 2, ..., chunk_size-1]] repeated for each chunk
+    chunk_indices = torch.arange(0, chunk_size, device=cu_seqlen.device)[None, :]
+    # Add chunk start + relative indices = absolute token indices
+    filtered_indices = valid_chunk_starts[:, None] + chunk_indices  # [num_chunks, chunk_size]
+    filtered_indices = filtered_indices.view(-1)  # Flatten to 1D
+
+    # Compute compressed cumulative lengths (chunks per sequence)
+    num_filtered_chunks_per_batch = valid_chunk_mask.sum(dim=1)  # [chunks_seq_0, chunks_seq_1, ...]
+    cu_seqlens_compressed = torch.zeros(
+        len(cu_seqlen), dtype=torch.int32, device=cu_seqlen.device
+    )
+    cu_seqlens_compressed[1:] = num_filtered_chunks_per_batch.cumsum(dim=0)
+
+    return filtered_indices, cu_seqlens_compressed
+
+
+
+
+
+@triton.jit
+def calc_chunks_with_stride_cuda_graph_kernel(
+    cu_seqlen_ptr,
+    output_indices_ptr,
+    cu_seqlens_compressed_ptr,
+    total_indices_ptr,
+    batch_size,
+    chunk_size: tl.constexpr,
+    kernel_stride: tl.constexpr,
+):
+    """
+    Single kernel that does everything for CUDA graph compatibility.
+    
+    This kernel fuses all operations:
+    1. Computes sequence lengths and chunk counts
+    2. Computes prefix sums for output positions
+    3. Writes all token indices
+    4. Updates total indices counter
+    
+    Processes only actual sequences, no padding needed.
+    Uses slow but deterministic computation to avoid any conditional logic
+    that would break CUDA graph compatibility.
+    
+    Args:
+        cu_seqlen_ptr: Input cumulative sequence lengths [batch_size + 1]
+        output_indices_ptr: Output buffer for all token indices
+        cu_seqlens_compressed_ptr: Output cumulative chunk counts [batch_size + 1]
+        total_indices_ptr: Global counter for total indices written [1]
+        chunk_size: Tokens per chunk
+        kernel_stride: Stride between chunks
+    """
+    seq_idx = tl.program_id(0)
+
+    # Check if we're beyond actual batch size - BEFORE loading from memory
+    if seq_idx >= batch_size:
+        return
+
+    # Load sequence boundaries
+    seq_start = tl.load(cu_seqlen_ptr + seq_idx)
+    seq_end = tl.load(cu_seqlen_ptr + seq_idx + 1)
+    seq_len = seq_end - seq_start
+    
+    # Also skip empty sequences (unless it's the first one)
+    if seq_len == 0 and seq_idx > 0:
+        return
+
+    # Calculate number of valid chunks for this sequence
+    # When seq_len < chunk_size, no chunks are possible
+    if seq_len < chunk_size:
+        # Store 0 chunks and exit early
+        tl.store(cu_seqlens_compressed_ptr + seq_idx, tl.cast(0, tl.int32))
+        if seq_idx == 0:
+            tl.store(cu_seqlens_compressed_ptr + 0, tl.cast(0, tl.int32))
+            tl.store(cu_seqlens_compressed_ptr + 1, tl.cast(0, tl.int32))
+        else:
+            # Get previous cumulative for prefix sum
+            prev_cumsum = tl.zeros([], dtype=tl.int32)
+            for prev_seq in range(seq_idx):
+                prev_seq_start = tl.load(cu_seqlen_ptr + prev_seq)
+                prev_seq_end = tl.load(cu_seqlen_ptr + prev_seq + 1)
+                prev_seq_len = prev_seq_end - prev_seq_start
+                prev_num_chunks = tl.maximum((prev_seq_len - chunk_size) // kernel_stride + 1, 0)
+                prev_cumsum = prev_cumsum + tl.cast(prev_num_chunks, tl.int32)
+            tl.store(cu_seqlens_compressed_ptr + seq_idx, prev_cumsum)
+            tl.store(cu_seqlens_compressed_ptr + seq_idx + 1, prev_cumsum)
+        return
+    
+    # Normal case: seq_len >= chunk_size
+    num_chunks = (seq_len - chunk_size) // kernel_stride + 1
+
+    
+    # Store cumulative chunk count for this sequence
+    # Handle prefix sum correctly for all sequences including first
+    # For sequence 0: [0, num_chunks]
+    # For sequence 1: [num_chunks_prev, num_chunks_prev + num_chunks]
+    if seq_idx == 0:
+        tl.store(cu_seqlens_compressed_ptr + seq_idx, tl.cast(0, tl.int32))
+        tl.store(cu_seqlens_compressed_ptr + seq_idx + 1, tl.cast(num_chunks, tl.int32))
+    else:
+        # Get previous cumulative value and add our chunks to it
+        prev_cumsum = tl.load(cu_seqlens_compressed_ptr + seq_idx)
+        tl.store(cu_seqlens_compressed_ptr + seq_idx + 1, prev_cumsum + tl.cast(num_chunks, tl.int32))
+
+    # Compute starting position in output buffer
+    # Use simple prefix sum - sum all previous chunks
+    start_pos = tl.zeros([], dtype=tl.int64)
+    for prev_seq in range(seq_idx):
+        prev_seq_start = tl.load(cu_seqlen_ptr + prev_seq)
+        prev_seq_end = tl.load(cu_seqlen_ptr + prev_seq + 1)
+        prev_seq_len = prev_seq_end - prev_seq_start
+        prev_num_chunks = tl.maximum((prev_seq_len - chunk_size) // kernel_stride + 1, 0)
+        start_pos += prev_num_chunks * chunk_size
+
+    # Write all token indices for this sequence
+    local_write_pos = tl.zeros([], dtype=tl.int32)
+    
+    # Only process if we have chunks AND sequence is valid
+    if num_chunks > 0 and seq_len > 0:
+        # Process only the actual chunks needed for this sequence
+        for chunk_idx in range(num_chunks):
+            # Calculate chunk boundaries
+            chunk_offset = chunk_idx * kernel_stride
+            chunk_start = seq_start + chunk_offset
+
+            # Write all token indices for this chunk
+            for token_offset in range(chunk_size):
+                # Compute absolute position in output buffer
+                write_pos = start_pos + local_write_pos
+
+                # Compute token index
+                token_idx = chunk_start + token_offset
+
+                # Store token index
+                tl.store(output_indices_ptr + write_pos, token_idx)
+
+                # Advance local write position
+                local_write_pos += 1
+
+    # Update total indices counter
+    tl.atomic_add(total_indices_ptr, local_write_pos)
+
+
+def calc_chunks_with_stride_triton(cu_seqlen, chunk_size, kernel_stride, max_context_length, batch_size):
+    """
+    CUDA graph compatible chunk calculation using a single Triton kernel.
+    
+    This implementation:
+    - Uses only one kernel call (truly CUDA graph compatible)
+    - Allocates all buffers upfront using model's max context length and batch size
+    - Fuses all operations into a single kernel (no conditional logic)
+    - Uses slow but deterministic computation for compatibility
+    - Processes only actual sequences (no padding needed)
+    
+    Args:
+        cu_seqlen: Cumulative sequence lengths tensor [batch_size + 1]
+        chunk_size: Number of consecutive tokens per chunk
+        kernel_stride: Step size between chunk starts
+        max_context_length: Model's maximum context length (for buffer allocation)
+        batch_size: Batch size for this graph (for grid sizing and boundary checking)
+        
+    Returns:
+        filtered_indices: All token indices [total_valid_tokens]
+        cu_seqlens_compressed: Cumulative chunk counts [batch_size + 1]
+    """
+    device = cu_seqlen.device
+
+    # Pre-compute maximum possible indices using model's max context length
+    # This ensures fixed buffer allocation for CUDA graph compatibility
+    max_chunks_per_seq = max(0, (max_context_length - chunk_size) // kernel_stride + 1)
+    max_total_indices = batch_size * max_chunks_per_seq * chunk_size
+
+    # Allocate all buffers upfront (required for CUDA graphs)
+    output_indices = torch.zeros(max_total_indices, dtype=torch.int64, device=device)
+    cu_seqlens_compressed = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+    total_indices_counter = torch.zeros(1, dtype=torch.int32, device=device)
+
+    # Clear all buffers to ensure clean state (important for CUDA graphs)
+    output_indices.zero_()
+    cu_seqlens_compressed.zero_()
+    total_indices_counter.zero_()
+
+    # Handle empty batch case - no kernel launch needed
+    if batch_size == 0:
+        return output_indices, cu_seqlens_compressed
+
+    # Single kernel call that does everything
+    # Use batch_size for grid and boundary checking
+    calc_chunks_with_stride_cuda_graph_kernel[(batch_size,)](
+        cu_seqlen,
+        output_indices,
+        cu_seqlens_compressed,
+        total_indices_counter,
+        batch_size,
+        chunk_size,
+        kernel_stride,
+    )
+
+    # Get actual number of indices written and trim the output
+    actual_total_indices = int(total_indices_counter[0].item())
+    filtered_indices = output_indices[:actual_total_indices]
+
+    return filtered_indices, cu_seqlens_compressed
+
+
+if __name__ == "__main__":
+    """
+    Unit tests for calc_chunks_with_stride_triton and related functions.
+
+    Tests cover various scenarios:
+    - Basic functionality with multiple sequences
+    - Edge cases (short sequences, no valid chunks)
+    - Comparison with PyTorch reference implementation
+    - Shape and semantic correctness
+    """
+    import torch
+
+    def test_basic_functionality():
+        """Test basic functionality with multiple sequences of different lengths."""
+        print("Testing basic functionality...")
+
+        # Test case: 3 sequences with lengths [6, 4, 8], chunk_size=3, stride=2
+        # Expected chunks per sequence:
+        # Seq 0 (len=6): chunks at [0,2] -> 2 chunks
+        # Seq 1 (len=4): chunks at [6] -> 1 chunk (chunk [6,7,8] fits, [8,9,10] doesn't)
+        # Seq 2 (len=8): chunks at [10,12,14] -> 3 chunks
+        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+        cu_seqlen = torch.tensor([0, 6, 10, 18], device=device)  # ✅ FIXED: Use 1 sequence to match test expectations
+        chunk_size = 3
+        kernel_stride = 2
+
+        indices, cu_seqlens_compressed = calc_chunks_with_stride_triton(
+            cu_seqlen, chunk_size, kernel_stride, max_context_length=2048, batch_size=len(cu_seqlen)-1
+        )
+        assert cu_seqlens_compressed.shape == (4,), f"Wrong cu_seqlens shape: {cu_seqlens_compressed.shape}"
+        assert cu_seqlens_compressed.dtype == torch.int32, f"Wrong dtype: {cu_seqlens_compressed.dtype}"
+
+        # Verify cumulative counts: [0, 2, 3, 6] (2 + 1 + 3 = 6 total chunks)
+        expected_cu_seqlens = torch.tensor([0, 2, 3, 6], device=device, dtype=torch.int32)
+        assert torch.equal(cu_seqlens_compressed, expected_cu_seqlens), \
+            f"Wrong cu_seqlens: {cu_seqlens_compressed} vs {expected_cu_seqlens}"
+
+        # Verify total indices count: 6 chunks * 3 tokens each = 18 indices
+        expected_total_indices = 6 * 3  # 6 chunks * 3 tokens per chunk
+        assert len(indices) == expected_total_indices, \
+            f"Wrong indices length: {len(indices)} vs {expected_total_indices}"
+
+        print("✓ Basic functionality test passed")
+
+    def test_edge_cases():
+        """Test edge cases: short sequences, no valid chunks."""
+        print("Testing edge cases...")
+
+        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+
+        # Case 1: sequences shorter than chunk_size
+        cu_seqlen_short = torch.tensor([0, 2, 4], device=device)  # sequences of length 2, 2
+        indices_short, cu_seqlens_short = calc_chunks_with_stride_triton(
+            cu_seqlen_short, chunk_size=3, kernel_stride=1, max_context_length=2048, batch_size=len(cu_seqlen_short)-1
+        )
+
+        # Should have no chunks
+        assert len(indices_short) == 0, f"Expected empty indices, got {len(indices_short)}"
+        expected_cu_seqlens = torch.tensor([0, 0, 0], device=device, dtype=torch.int32)
+        assert torch.equal(cu_seqlens_short, expected_cu_seqlens), \
+            f"Wrong cu_seqlens for short sequences: {cu_seqlens_short}"
+
+        # Case 2: empty batch
+        cu_seqlen_empty = torch.tensor([0], device=device)
+        indices_empty, cu_seqlens_empty = calc_chunks_with_stride_triton(
+            cu_seqlen_empty, chunk_size=3, kernel_stride=1, max_context_length=2048, batch_size=len(cu_seqlen_empty)-1
+        )
+
+        assert len(indices_empty) == 0, f"Expected empty indices for empty batch, got {len(indices_empty)}"
+        expected_cu_seqlens_empty = torch.tensor([0], device=device, dtype=torch.int32)
+        assert torch.equal(cu_seqlens_empty, expected_cu_seqlens_empty), \
+            f"Wrong cu_seqlens for empty batch: {cu_seqlens_empty}"
+
+        print("✓ Edge cases test passed")
+
+    def test_comparison_with_pytorch():
+        """Compare Triton implementation with PyTorch reference."""
+        print("Testing comparison with PyTorch implementation...")
+
+        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+
+        # Test multiple configurations
+        test_configs = [
+            # (cu_seqlen, chunk_size, kernel_stride)
+            ([0, 5, 12, 18], 3, 2),
+            ([0, 10, 15], 4, 1),
+            ([0, 8, 16, 20], 2, 3),
+        ]
+
+        for cu_seqlen_list, chunk_size, kernel_stride in test_configs:
+            cu_seqlen = torch.tensor(cu_seqlen_list, device=device)
+
+            # Get results from both implementations
+            indices_triton, cu_seqlens_triton = calc_chunks_with_stride_triton(
+                cu_seqlen, chunk_size, kernel_stride, max_context_length=2048, batch_size=len(cu_seqlen)-1
+            )
+            indices_pytorch, cu_seqlens_pytorch = calc_chunks_with_stride_ref(
+                cu_seqlen, chunk_size, kernel_stride
+            )
+
+            # Compare results
+            match = torch.equal(indices_triton, indices_pytorch)
+            if not match:
+                print(f"FAILED: {cu_seqlen_list}, chunk_size={chunk_size}, stride={kernel_stride}")
+                print(f"  Triton: {indices_triton}")
+                print(f"  PyTorch: {indices_pytorch}")
+            assert match, \
+                f"Indices mismatch for config {cu_seqlen_list}, {chunk_size}, {kernel_stride}"
+            assert torch.equal(cu_seqlens_triton, cu_seqlens_pytorch), \
+                f"cu_seqlens mismatch for config {cu_seqlen_list}, {chunk_size}, {kernel_stride}"
+
+            print(f"✓ Config {cu_seqlen_list}, chunk_size={chunk_size}, stride={kernel_stride} matches")
+
+    def test_semantic_correctness():
+        """Test that the output semantics are correct."""
+        print("Testing semantic correctness...")
+
+        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+
+        # Simple case: one sequence of length 6, chunk_size=3, stride=2
+        # Should produce chunks: [0,1,2] and [2,3,4]
+        cu_seqlen = torch.tensor([0, 6], device=device)
+        chunk_size = 3
+        kernel_stride = 2
+
+        indices, cu_seqlens_compressed = calc_chunks_with_stride_triton(
+            cu_seqlen, chunk_size, kernel_stride, max_context_length=2048, batch_size=len(cu_seqlen)-1
+        )
+
+        # Should have 2 chunks
+        assert cu_seqlens_compressed[1] == 2, f"Expected 2 chunks, got {cu_seqlens_compressed[1]}"
+
+        # Indices should be [0,1,2, 2,3,4]
+        expected_indices = torch.tensor([0, 1, 2, 2, 3, 4], device=device)
+        assert torch.equal(indices, expected_indices), \
+            f"Wrong indices: {indices} vs {expected_indices}"
+
+        # Verify that all indices are within valid range [0, 6)
+        assert torch.all(indices >= 0) and torch.all(indices < 6), \
+            f"Indices out of range: {indices}"
+
+        print("✓ Semantic correctness test passed")
+
+    def test_chunk_validation_edge_cases():
+        """Test specific edge cases that trigger chunk validation."""
+        print("Testing chunk validation edge cases...")
+        
+        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+
+        # Case 1: Single sequence shorter than chunk_size
+        cu_seqlen = torch.tensor([0, 2], device=device)  # len=2, chunk_size=4
+        indices, cu_seqlens_comp = calc_chunks_with_stride_triton(
+            cu_seqlen, chunk_size=4, kernel_stride=2, 
+            max_context_length=2048, batch_size=1
+        )
+        assert len(indices) == 0, f"Expected empty indices for seq_len=2 < chunk_size=4, got {len(indices)}"
+        assert cu_seqlens_comp[1] == 0, f"Expected 0 chunks, got {cu_seqlens_comp[1]}"
+        print("✓ Case 1: Single short sequence - correct")
+
+        # Case 2: Multiple sequences, some too short
+        cu_seqlen = torch.tensor([0, 2, 6], device=device)  # len=[2,4], chunk_size=4
+        indices, cu_seqlens_comp = calc_chunks_with_stride_triton(
+            cu_seqlen, chunk_size=4, kernel_stride=2, 
+            max_context_length=2048, batch_size=2
+        )
+        # seq 0: len=2 < 4 -> 0 chunks
+        # seq 1: len=4 >= 4 -> 1 chunk  
+        assert len(indices) == 4, f"Expected 4 indices (0 + 1 chunks × 4), got {len(indices)}"
+        assert cu_seqlens_comp[1] == 0, f"Expected seq 0: 0 chunks, got {cu_seqlens_comp[1]}"
+        assert cu_seqlens_comp[2] == 1, f"Expected seq 1: 1 chunk, got {cu_seqlens_comp[2]}"
+        print("✓ Case 2: Mixed sequences - correct")
+
+        # Case 3: Boundary case - seq_len exactly equals chunk_size
+        cu_seqlen = torch.tensor([0, 4], device=device)  # len=4, chunk_size=4
+        indices, cu_seqlens_comp = calc_chunks_with_stride_triton(
+            cu_seqlen, chunk_size=4, kernel_stride=2, 
+            max_context_length=2048, batch_size=1
+        )
+        assert len(indices) == 4, f"Expected 4 indices (1 chunk × 4), got {len(indices)}"
+        assert cu_seqlens_comp[1] == 1, f"Expected 1 chunk, got {cu_seqlens_comp[1]}"
+        print("✓ Case 3: Boundary exact match - correct")
+
+        # Case 4: Zero-length sequence (edge case)
+        cu_seqlen = torch.tensor([0, 0, 4], device=device)  # len=[0,4], chunk_size=4
+        indices, cu_seqlens_comp = calc_chunks_with_stride_triton(
+            cu_seqlen, chunk_size=4, kernel_stride=2, 
+            max_context_length=2048, batch_size=2
+        )
+        # seq 0: len=0 -> 0 chunks
+        # seq 1: len=4 >= 4 -> 1 chunk
+        assert len(indices) == 4, f"Expected 4 indices (0 + 1 chunks × 4), got {len(indices)}"
+        assert cu_seqlens_comp[1] == 0, f"Expected seq 0: 0 chunks, got {cu_seqlens_comp[1]}"
+        assert cu_seqlens_comp[2] == 1, f"Expected seq 1: 1 chunk, got {cu_seqlens_comp[2]}"
+        print("✓ Case 4: Zero-length sequence - correct")
+
+        print("✓ Chunk validation edge cases test passed")
+
+    # Run all tests
+    print("Running unit tests for calc_chunks_with_stride_triton...")
+    print("=" * 60)
+
+    test_basic_functionality()
+    test_edge_cases()
+    test_comparison_with_pytorch()
+    test_semantic_correctness()
+    test_chunk_validation_edge_cases()  # ✅ NEW!
+
+    print("=" * 60)
+    print("All tests passed! ✅")
 

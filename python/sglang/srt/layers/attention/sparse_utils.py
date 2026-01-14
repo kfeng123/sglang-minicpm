@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.flashattention_backend import FlashAttentionMetadata
 
-from sglang.srt.layers.attention.sparse_kernels import compress_k_triton
+from sglang.srt.layers.attention.sparse_kernels import compress_k_triton, calc_chunks_with_stride_triton
 
 @lru_cache(maxsize=16)
 def calc_chunks_with_stride(cu_seqlen, chunk_size, kernel_stride):
@@ -183,6 +183,8 @@ class CompressK(torch.nn.Module):
         if True:
             compressed_k_original, cu_seqlens_compressed_original = self.forward_original(k, cu_seqlens)
             if compressed_k_triton.numel() > 0:
+                print("compressed_k_triton.shape", compressed_k_triton.shape)
+                print("compressed_k_original.shape", compressed_k_original.shape)
                 print(torch.abs(compressed_k_triton - compressed_k_original).max())
                 assert(torch.abs(compressed_k_triton - compressed_k_original).max() < 1e3)
                 assert(torch.equal(cu_seqlens_compressed_trition, cu_seqlens_compressed_original))
@@ -201,9 +203,24 @@ class CompressK(torch.nn.Module):
             cu_seqlens_compressed (torch.Tensor): Updated cumulative sequence lengths after compression.
         """
         # Compute chunk-related metadata, with stride support
-        filtered_k_indices, cu_seqlens_compressed = calc_chunks_with_stride(
+        
+        # Derive batch_size from cu_seqlens - must match actual data for correct kernel execution
+        # TODO pass these two as arguments
+        actual_batch_size = len(cu_seqlens) - 1
+        max_context_length = 20480 * 16
+        
+        filtered_k_indices, cu_seqlens_compressed = calc_chunks_with_stride_triton(
+            cu_seqlens, self.kernel_size, self.kernel_stride, max_context_length, actual_batch_size
+        )
+
+        print("filtered_k_indices.shape", filtered_k_indices.shape)
+        print("cu_seqlens_compressed.shape", cu_seqlens_compressed.shape)
+
+        filtered_k_indices_original, cu_seqlens_compressed_original = calc_chunks_with_stride(
             cu_seqlens, self.kernel_size, self.kernel_stride
         )
+        print("filtered_k_indices_original.shape", filtered_k_indices_original.shape)
+        print("cu_seqlens_compressed_original.shape", cu_seqlens_compressed_original.shape)
 
         compressed_k = compress_k_triton(
             k,
