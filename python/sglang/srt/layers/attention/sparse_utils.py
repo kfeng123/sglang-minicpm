@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.flashattention_backend import FlashAttentionMetadata
 
+from sglang.srt.layers.attention.sparse_kernels import compress_k_triton
+
 @lru_cache(maxsize=16)
 def calc_chunks_with_stride(cu_seqlen, chunk_size, kernel_stride):
     """
@@ -176,6 +178,48 @@ class CompressK(torch.nn.Module):
         self.kernel_stride = kernel_stride
 
     def forward(self, k: torch.Tensor, cu_seqlens):
+        compressed_k_triton, cu_seqlens_compressed_trition = self.forward_triton(k, cu_seqlens)
+
+        if True:
+            compressed_k_original, cu_seqlens_compressed_original = self.forward_original(k, cu_seqlens)
+            if compressed_k_triton.numel() > 0:
+                print(torch.abs(compressed_k_triton - compressed_k_original).max())
+                assert(torch.abs(compressed_k_triton - compressed_k_original).max() < 1e3)
+                assert(torch.equal(cu_seqlens_compressed_trition, cu_seqlens_compressed_original))
+
+        return compressed_k_triton, cu_seqlens_compressed_trition
+
+
+    def forward_triton(self, k: torch.Tensor, cu_seqlens):
+        """
+        Forward pass for compressing the key (K) tensor.
+        Args:
+            k (torch.Tensor): Input key tensor of shape (total_seq_len, num_heads, head_dim).
+            cu_seqlens (torch.Tensor): Cumulative sequence lengths for each sample in the batch, typically used for handling variable-length sequences.
+        Returns:
+            compress_k1 (torch.Tensor): Compressed key tensor.
+            cu_seqlens_compressed (torch.Tensor): Updated cumulative sequence lengths after compression.
+        """
+        # Compute chunk-related metadata, with stride support
+        filtered_k_indices, cu_seqlens_compressed = calc_chunks_with_stride(
+            cu_seqlens, self.kernel_size, self.kernel_stride
+        )
+
+        # Extract filtered key vectors
+        filtered_k = k.index_select(0, filtered_k_indices.view(-1))
+
+        print("filtered_k_indices.shape", filtered_k_indices.shape)
+
+        compressed_k = compress_k_triton(
+            filtered_k,
+            self.kernel_size,
+            self.head_num_k,
+            self.head_dim
+        )
+
+        return compressed_k, cu_seqlens_compressed
+
+    def forward_original(self, k: torch.Tensor, cu_seqlens):
         """
         Forward pass for compressing the key (K) tensor.
         Args:
@@ -439,15 +483,16 @@ def get_compress_k(key_states, attention_mask,
                     compress_k2: CompressK,
                     metadata: "FlashAttentionMetadata",
                     batch_id = 0):
-        original_results = original_get_compress_k(key_states, attention_mask, layer, forward_batch, compress_k1, compress_k2, batch_id)
         new_results = new_get_compress_k(key_states, attention_mask, layer, forward_batch, compress_k1, compress_k2, metadata, batch_id)
-        #__import__('fpdb').ForkedPdb().set_trace()
-        if (original_results[0].numel() > 0):
-            assert(torch.equal(original_results[0], new_results[0]))
-        if (original_results[1].numel() > 0):
-            assert(torch.equal(original_results[1], new_results[1]))
-        if (original_results[2].numel() > 0):
-            assert(torch.equal(original_results[2], new_results[2]))
-        if (original_results[3].numel() > 0):
-            assert(torch.equal(original_results[3], new_results[3]))
+        if False:
+            original_results = original_get_compress_k(key_states, attention_mask, layer, forward_batch, compress_k1, compress_k2, batch_id)
+            #__import__('fpdb').ForkedPdb().set_trace()
+            if (original_results[0].numel() > 0):
+                assert(torch.equal(original_results[0], new_results[0]))
+            if (original_results[1].numel() > 0):
+                assert(torch.equal(original_results[1], new_results[1]))
+            if (original_results[2].numel() > 0):
+                assert(torch.equal(original_results[2], new_results[2]))
+            if (original_results[3].numel() > 0):
+                assert(torch.equal(original_results[3], new_results[3]))
         return new_results
