@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.flashattention_backend import FlashAttentionMetadata
 
-from sglang.srt.layers.attention.sparse_kernels import compress_k_triton, calc_chunks_with_stride_triton
+from sglang.srt.layers.attention.sparse_kernels import (
+    calc_chunks_with_stride_cuda_graph_kernel,
+    compress_mean_kernel,
+)
+import triton
 
 @lru_cache(maxsize=16)
 def calc_chunks_with_stride(cu_seqlen, chunk_size, kernel_stride):
@@ -202,32 +206,64 @@ class CompressK(torch.nn.Module):
             compress_k1 (torch.Tensor): Compressed key tensor.
             cu_seqlens_compressed (torch.Tensor): Updated cumulative sequence lengths after compression.
         """
-        # Compute chunk-related metadata, with stride support
-        
         # Derive batch_size from cu_seqlens - must match actual data for correct kernel execution
         # TODO pass these two as arguments
         actual_batch_size = len(cu_seqlens) - 1
-        max_context_length = 20480 * 16
+        max_context_length = 20480 
+        device = cu_seqlens.device
         
-        filtered_k_indices, cu_seqlens_compressed = calc_chunks_with_stride_triton(
-            cu_seqlens, self.kernel_size, self.kernel_stride, max_context_length, actual_batch_size
+        # ===== Extracted logic from calc_chunks_with_stride_triton =====
+        # Buffer allocation logic
+        max_chunks_per_seq = max(0, (max_context_length - self.kernel_size) // self.kernel_stride + 1)
+        max_total_indices = actual_batch_size * max_chunks_per_seq * self.kernel_size
+        output_indices = torch.zeros(max_total_indices, dtype=torch.int64, device=device)
+        cu_seqlens_compressed = torch.zeros(actual_batch_size + 1, dtype=torch.int32, device=device)
+        total_indices_counter = torch.zeros(1, dtype=torch.int32, device=device)
+        
+        # Clear all buffers to ensure clean state (important for CUDA graphs)
+        output_indices.zero_()
+        cu_seqlens_compressed.zero_()
+        total_indices_counter.zero_()
+        
+        # Kernel call logic - direct call to calc_chunks_with_stride_cuda_graph_kernel
+        calc_chunks_with_stride_cuda_graph_kernel[(actual_batch_size,)](
+            cu_seqlens,
+            output_indices,
+            cu_seqlens_compressed,
+            total_indices_counter,
+            actual_batch_size,
+            self.kernel_size,
+            self.kernel_stride,
         )
-
-        print("filtered_k_indices.shape", filtered_k_indices.shape)
-        print("cu_seqlens_compressed.shape", cu_seqlens_compressed.shape)
-
-        filtered_k_indices_original, cu_seqlens_compressed_original = calc_chunks_with_stride(
-            cu_seqlens, self.kernel_size, self.kernel_stride
+        
+        # Result trimming logic
+        actual_total_indices = int(total_indices_counter[0].item())
+        filtered_k_indices = output_indices[:actual_total_indices]
+        
+        # ===== Extracted logic from compress_k_triton =====
+        # Buffer allocation and kernel call logic
+        num_elements = filtered_k_indices.numel()
+        num_chunks = num_elements // self.kernel_size
+        
+        compressed_k = torch.empty(
+            (num_chunks, self.head_num_k, self.head_dim),
+            dtype=k.dtype,
+            device=k.device
         )
-        print("filtered_k_indices_original.shape", filtered_k_indices_original.shape)
-        print("cu_seqlens_compressed_original.shape", cu_seqlens_compressed_original.shape)
-
-        compressed_k = compress_k_triton(
+        
+        BLOCK_SIZE = triton.next_power_of_2(self.head_dim)
+        grid = (num_chunks, self.head_num_k)
+        
+        # Direct kernel call to compress_mean_kernel
+        compress_mean_kernel[grid](
             k,
             filtered_k_indices,
+            compressed_k,
+            num_chunks,
             self.kernel_size,
             self.head_num_k,
-            self.head_dim
+            self.head_dim,
+            BLOCK_SIZE,
         )
 
         return compressed_k, cu_seqlens_compressed
@@ -260,7 +296,7 @@ def _get_unpad_data(attention_mask):
     seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
     indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
     max_seqlen_in_batch = seqlens_in_batch.max().item()
-    cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.torch.int32), (1, 0))
+    cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0))
     return (
         indices,
         cu_seqlens,

@@ -380,10 +380,6 @@ def calc_chunks_with_stride_triton(cu_seqlen, chunk_size, kernel_stride, max_con
     cu_seqlens_compressed.zero_()
     total_indices_counter.zero_()
 
-    # Handle empty batch case - no kernel launch needed
-    if batch_size == 0:
-        return output_indices, cu_seqlens_compressed
-
     # Single kernel call that does everything
     # Use batch_size for grid and boundary checking
     calc_chunks_with_stride_cuda_graph_kernel[(batch_size,)](
