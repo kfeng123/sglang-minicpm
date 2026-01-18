@@ -527,6 +527,81 @@ def new_get_compress_k(key_states, attention_mask,
     return full_compressed_k1, full_compressed_cu_seqlens, full_compressed_k2, full_compressed_cu_seqlens2
 
 
+def compress_k_core(layer, batch, k_stride, token_to_kv_pool, key_cache, token_table, compressed_k_table, new_k_token_nums, cu_new_k_token_nums, history_compress_k_token_nums, cu_new_compress_k_token_nums, new_compress_k_token_nums, total_compress_k_token_nums, cu_total_compress_k_token_nums, kernel_size, kernel_stride, max_context_length):
+
+    x = torch.repeat_interleave(torch.arange(batch, device=new_k_token_nums.device, dtype=torch.int32), new_k_token_nums)
+    y = torch.arange(cu_new_k_token_nums[-1].item(), device=new_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_k_token_nums[:-1], new_k_token_nums) + torch.repeat_interleave(history_compress_k_token_nums * k_stride, new_k_token_nums)
+    k_indices = token_table[x, y]
+
+
+    k = key_cache[k_indices, :, :]
+
+
+    head_num_k = key_cache.shape[1]
+    head_dim = key_cache.shape[2]
+
+
+    # ==============================================================================
+    # BUFFER ALLOCATION
+    # ==============================================================================
+    
+    # Use provided explicit parameters for buffer allocation
+    max_chunks_per_seq = max(0, (max_context_length - kernel_size) // kernel_stride + 1)
+    max_total_chunks = batch * max_chunks_per_seq
+    
+    # Allocate maximum possible output buffers
+    compressed_k = torch.zeros(
+        max_total_chunks, head_num_k, head_dim, 
+        dtype=k.dtype, device=k.device
+    )
+    cu_seqlens_compressed = torch.zeros(batch + 1, dtype=torch.int32, device=k.device)
+    cu_seqlens_compressed[0] = 0  # Initialize
+    
+    # Launch single kernel that does everything
+    BLOCK_SIZE = triton.next_power_of_2(head_dim)
+    grid = (batch, max_chunks_per_seq, head_num_k)
+    
+    compress_k_complete_kernel[grid](
+        k,
+        cu_new_k_token_nums,
+        compressed_k,
+        cu_seqlens_compressed,
+        batch,
+        max_chunks_per_seq,
+        head_num_k,
+        head_dim,
+        kernel_size,
+        kernel_stride,
+        BLOCK_SIZE,
+    )
+    
+    actual_total_chunks = cu_seqlens_compressed[-1].item()
+    #   compressed_k (torch.Tensor): Compressed key tensor of shape [num_chunks, num_heads, head_dim].
+    #                             Each chunk represents mean-pooled values from kernel_size consecutive tokens.
+    new_compressed_k = compressed_k[:actual_total_chunks]
+
+
+    x = torch.repeat_interleave(torch.arange(batch, device=cu_new_compress_k_token_nums.device, dtype=torch.int32), new_compress_k_token_nums)
+    y = torch.arange(cu_new_compress_k_token_nums[-1].item(), device=cu_new_compress_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_compress_k_token_nums[:-1], new_compress_k_token_nums) + torch.repeat_interleave(history_compress_k_token_nums, new_compress_k_token_nums)
+    new_compressed_k_indices = compressed_k_table[x, y]
+
+
+    token_to_kv_pool.set_kv_buffer(layer, new_compressed_k_indices, new_compressed_k, new_compressed_k, None, None)
+
+    # full_compressed_k_indices semantic:
+    # if batch == 1
+    # full_compressed_k_indices = compressed_k_table[:total_compress_k_token_num]
+    # in general, it can be computed as:
+    # full_compressed_k_indices = torch.zeros([cu_total_compress_k_token_nums[-1]])
+    #for i in range(batch):
+    #     full_compressed_k_indices[cu_total_compress_k_token_nums[i]:cu_total_compress_k_token_nums[i+1]] = compressed_k_table[i, :total_compress_k_token_nums[i]]
+    x = torch.repeat_interleave(torch.arange(batch, device=cu_total_compress_k_token_nums.device, dtype=torch.int32), total_compress_k_token_nums)
+    y = torch.arange(cu_total_compress_k_token_nums[-1].item(), device=cu_total_compress_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_total_compress_k_token_nums[:-1], total_compress_k_token_nums)
+    full_compressed_k_indices = compressed_k_table[x, y]
+    full_compressed_k = key_cache[full_compressed_k_indices]
+    return full_compressed_k
+
+
 def new_get_compress_k_batch(key_states, attention_mask, 
                     layer,
                     forward_batch,
@@ -534,6 +609,7 @@ def new_get_compress_k_batch(key_states, attention_mask,
                     compress_k2: CompressK,
                     metadata: "FlashAttentionMetadata"):
     batch = len(forward_batch.req_pool_indices)
+    max_context_length = 20480
 
     # k1 stride is 16, window is 32
     # k2 stride is 64, windiw is 128
@@ -547,9 +623,9 @@ def new_get_compress_k_batch(key_states, attention_mask,
     # key_cache [-1, head_num, head_size]
     # metadata.cu_seqlens_q [batch_size + 1]
     # metadata.cu_seqlens_k [batch_size + 1]
-    # token_table [token_num]: the pre-allocated locs of normal tokens
-    # k1_loc [total_compress_k1_token_num]: the pre-allocated locs of compress k1 tokens
-    # k2_loc [total_compress_k2_token_num]: the pre-allocated locs of compress k2 tokens
+    # token_table [batch_size, token_num]: the pre-allocated locs of normal tokens
+    # k1_table [batch_size, total_compress_k1_token_num]: the pre-allocated locs of compress k1 tokens
+    # k2_table [batch_size, total_compress_k2_token_num]: the pre-allocated locs of compress k2 tokens
     # theses arguments should be dirrectly passed in
 
     req_ids = forward_batch.req_pool_indices
@@ -562,9 +638,9 @@ def new_get_compress_k_batch(key_states, attention_mask,
 
     token_table = req_to_token_pool.req_to_token[req_ids]
 
-    k1_loc = req_to_token_pool.req_to_sparse_k1_token[req_ids]
-    k2_loc = req_to_token_pool.req_to_sparse_k2_token[req_ids]
-    ##################### start computation ######################
+    k1_table = req_to_token_pool.req_to_sparse_k1_token[req_ids]
+    k2_table = req_to_token_pool.req_to_sparse_k2_token[req_ids]
+    ##################### prepare of computation ######################
 
     # token_nums = history_lens + input_lens
     token_nums = metadata.cu_seqlens_k[1:] - metadata.cu_seqlens_k[:-1]
@@ -597,64 +673,11 @@ def new_get_compress_k_batch(key_states, attention_mask,
     cu_total_compress_k1_token_nums = F.pad(torch.cumsum(total_compress_k1_token_nums, dim = 0, dtype=torch.int32), (1, 0))
     cu_total_compress_k2_token_nums = F.pad(torch.cumsum(total_compress_k2_token_nums, dim = 0, dtype=torch.int32), (1, 0))
 
-    # if batch == 1
-    #k1_indices = token_table[(history_compress_k1_token_num * k1_stride):token_num]
-    #k2_indices = token_table[(history_compress_k2_token_num * k2_stride):token_num]
-    x = torch.repeat_interleave(torch.arange(batch, device=token_nums.device, dtype=torch.int32), new_k1_token_nums)
-    y = torch.arange(cu_new_k1_token_nums[-1].item(), device=token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_k1_token_nums[:-1], new_k1_token_nums) + torch.repeat_interleave(history_compress_k1_token_nums * k1_stride, new_k1_token_nums)
-    k1_indices = token_table[x, y]
+    # deal with k1
+    full_compressed_k1 = compress_k_core(layer, batch, k1_stride, token_to_kv_pool, key_cache, token_table, k1_table, new_k1_token_nums, cu_new_k1_token_nums, history_compress_k1_token_nums, cu_new_compress_k1_token_nums, new_compress_k1_token_nums, total_compress_k1_token_nums, cu_total_compress_k1_token_nums, k1_l, k1_stride, max_context_length)
 
-    x = torch.repeat_interleave(torch.arange(batch, device=token_nums.device, dtype=torch.int32), new_k2_token_nums)
-    y = torch.arange(cu_new_k2_token_nums[-1].item(), device=token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_k2_token_nums[:-1], new_k2_token_nums) + torch.repeat_interleave(history_compress_k2_token_nums * k2_stride, new_k2_token_nums)
-    k2_indices = token_table[x, y]
-
-
-    # sparse_k1_indices semantic:
-    # if batch == 1
-    # sparse_k1_indices = k1_loc[history_compress_k1_token_num : total_compress_k1_token_num]
-    # in general, it can be computed as:
-    # sparse_k1_indices = torch.zeros([cu_new_compress_k1_token_nums[-1]])
-    #for i in range(batch):
-    #     sparse_k1_indices[cu_new_compress_k1_token_nums[i]:cu_new_compress_k1_token_nums[i+1]] = k1_loc[i, history_compress_k1_token_nums[i] : total_compress_k1_token_nums[i]]
-    x = torch.repeat_interleave(torch.arange(batch, device=cu_new_compress_k1_token_nums.device, dtype=torch.int32), new_compress_k1_token_nums)
-    y = torch.arange(cu_new_compress_k1_token_nums[-1].item(), device=cu_new_compress_k1_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_compress_k1_token_nums[:-1], new_compress_k1_token_nums) + torch.repeat_interleave(history_compress_k1_token_nums, new_compress_k1_token_nums)
-    sparse_k1_indices = k1_loc[x, y]
-
-    x = torch.repeat_interleave(torch.arange(batch, device=cu_new_compress_k2_token_nums.device, dtype=torch.int32), new_compress_k2_token_nums)
-    y = torch.arange(cu_new_compress_k2_token_nums[-1].item(), device=cu_new_compress_k2_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_compress_k2_token_nums[:-1], new_compress_k2_token_nums) + torch.repeat_interleave(history_compress_k2_token_nums, new_compress_k2_token_nums)
-    sparse_k2_indices = k2_loc[x, y]
-
-    k1 = key_cache[k1_indices, :, :]
-    new_compressed_k1, _ = compress_k(k1, cu_new_k1_token_nums)
-    token_to_kv_pool.set_kv_buffer(layer, sparse_k1_indices, new_compressed_k1, new_compressed_k1, None, None)
-    
-    # full_compressed_k1_indices semantic:
-    # if batch == 1
-    # full_compressed_k1_indices = k1_loc[:total_compress_k1_token_num]
-    # in general, it can be computed as:
-    # full_compressed_k1_indices = torch.zeros([cu_total_compress_k1_token_nums[-1]])
-    #for i in range(batch):
-    #     full_compressed_k1_indices[cu_total_compress_k1_token_nums[i]:cu_total_compress_k1_token_nums[i+1]] = k1_loc[i, :total_compress_k1_token_nums[i]]
-    x = torch.repeat_interleave(torch.arange(batch, device=cu_total_compress_k1_token_nums.device, dtype=torch.int32), total_compress_k1_token_nums)
-    y = torch.arange(cu_total_compress_k1_token_nums[-1].item(), device=cu_total_compress_k1_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_total_compress_k1_token_nums[:-1], total_compress_k1_token_nums)
-    full_compressed_k1_indices = k1_loc[x, y]
-    full_compressed_k1 = key_cache[full_compressed_k1_indices]
-
-    k2 = key_cache[k2_indices, :, :]
-    new_compressed_k2, _ = compress_k2(k2, cu_new_k2_token_nums)
-    token_to_kv_pool.set_kv_buffer(layer, sparse_k2_indices, new_compressed_k2, new_compressed_k2, None, None)
-    
-    # full_compressed_k2_indices semantic:
-    # if batch == 1
-    # full_compressed_k2_indices = k2_loc[:total_compress_k2_token_num]
-    # in general, it can be computed as:
-    # full_compressed_k2_indices = torch.zeros([cu_total_compress_k2_token_nums[-1]])
-    #for i in range(batch):
-    #     full_compressed_k2_indices[cu_total_compress_k2_token_nums[i]:cu_total_compress_k2_token_nums[i+1]] = k2_loc[i, :total_compress_k2_token_nums[i]]
-    x = torch.repeat_interleave(torch.arange(batch, device=cu_total_compress_k2_token_nums.device, dtype=torch.int32), total_compress_k2_token_nums)
-    y = torch.arange(cu_total_compress_k2_token_nums[-1].item(), device=cu_total_compress_k2_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_total_compress_k2_token_nums[:-1], total_compress_k2_token_nums)
-    full_compressed_k2_indices = k2_loc[x, y]
-    full_compressed_k2 = key_cache[full_compressed_k2_indices]
+    # deal with k2
+    full_compressed_k2 = compress_k_core(layer, batch, k2_stride, token_to_kv_pool, key_cache, token_table, k2_table, new_k2_token_nums, cu_new_k2_token_nums, history_compress_k2_token_nums, cu_new_compress_k2_token_nums, new_compress_k2_token_nums, total_compress_k2_token_nums, cu_total_compress_k2_token_nums, k2_l, k2_stride, max_context_length)
     
     return full_compressed_k1, cu_total_compress_k1_token_nums, full_compressed_k2, cu_total_compress_k2_token_nums
 
