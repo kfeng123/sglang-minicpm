@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 from sglang.srt.layers.attention.sparse_kernels import (
     compress_k_complete_kernel,
+    compress_k_complete_kernel_new,
 )
 import triton
 
@@ -560,7 +561,7 @@ def compress_k_core(layer, batch, k_stride, token_to_kv_pool, key_cache, token_t
     # Launch single kernel that does everything
     BLOCK_SIZE = triton.next_power_of_2(head_dim)
     grid = (batch, max_chunks_per_seq, head_num_k)
-    
+
     compress_k_complete_kernel[grid](
         k,
         cu_new_k_token_nums,
@@ -575,6 +576,81 @@ def compress_k_core(layer, batch, k_stride, token_to_kv_pool, key_cache, token_t
         BLOCK_SIZE,
     )
     
+    actual_total_chunks = cu_seqlens_compressed[-1].item()
+    #   compressed_k (torch.Tensor): Compressed key tensor of shape [num_chunks, num_heads, head_dim].
+    #                             Each chunk represents mean-pooled values from kernel_size consecutive tokens.
+    new_compressed_k = compressed_k[:actual_total_chunks]
+
+
+    x = torch.repeat_interleave(torch.arange(batch, device=cu_new_compress_k_token_nums.device, dtype=torch.int32), new_compress_k_token_nums)
+    y = torch.arange(cu_new_compress_k_token_nums[-1].item(), device=cu_new_compress_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_compress_k_token_nums[:-1], new_compress_k_token_nums) + torch.repeat_interleave(history_compress_k_token_nums, new_compress_k_token_nums)
+    new_compressed_k_indices = compressed_k_table[x, y]
+
+
+    token_to_kv_pool.set_kv_buffer(layer, new_compressed_k_indices, new_compressed_k, new_compressed_k, None, None)
+
+    # full_compressed_k_indices semantic:
+    # if batch == 1
+    # full_compressed_k_indices = compressed_k_table[:total_compress_k_token_num]
+    # in general, it can be computed as:
+    # full_compressed_k_indices = torch.zeros([cu_total_compress_k_token_nums[-1]])
+    #for i in range(batch):
+    #     full_compressed_k_indices[cu_total_compress_k_token_nums[i]:cu_total_compress_k_token_nums[i+1]] = compressed_k_table[i, :total_compress_k_token_nums[i]]
+    x = torch.repeat_interleave(torch.arange(batch, device=cu_total_compress_k_token_nums.device, dtype=torch.int32), total_compress_k_token_nums)
+    y = torch.arange(cu_total_compress_k_token_nums[-1].item(), device=cu_total_compress_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_total_compress_k_token_nums[:-1], total_compress_k_token_nums)
+    full_compressed_k_indices = compressed_k_table[x, y]
+    full_compressed_k = key_cache[full_compressed_k_indices]
+    return full_compressed_k
+
+
+def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, token_table, compressed_k_table, new_k_token_nums, cu_new_k_token_nums, history_compress_k_token_nums, cu_new_compress_k_token_nums, new_compress_k_token_nums, total_compress_k_token_nums, cu_total_compress_k_token_nums, kernel_size, kernel_stride, max_context_length):
+
+    x = torch.repeat_interleave(torch.arange(batch, device=new_k_token_nums.device, dtype=torch.int32), new_k_token_nums)
+    y = torch.arange(cu_new_k_token_nums[-1].item(), device=new_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_k_token_nums[:-1], new_k_token_nums) + torch.repeat_interleave(history_compress_k_token_nums * k_stride, new_k_token_nums)
+    k_indices = token_table[x, y]
+
+
+    k = key_cache[k_indices, :, :]
+
+
+    head_num_k = key_cache.shape[1]
+    head_dim = key_cache.shape[2]
+
+
+    # ==============================================================================
+    # BUFFER ALLOCATION
+    # ==============================================================================
+
+    # Use provided explicit parameters for buffer allocation
+    max_chunks_per_seq = max(0, (max_context_length - kernel_size) // kernel_stride + 1)
+    max_total_chunks = batch * max_chunks_per_seq
+
+    # Allocate maximum possible output buffers
+    compressed_k = torch.zeros(
+        max_total_chunks, head_num_k, head_dim,
+        dtype=k.dtype, device=k.device
+    )
+    cu_seqlens_compressed = torch.zeros(batch + 1, dtype=torch.int32, device=k.device)
+    cu_seqlens_compressed[0] = 0  # Initialize
+
+    # Launch single kernel that does everything
+    BLOCK_SIZE = triton.next_power_of_2(head_dim)
+    grid = (batch, max_chunks_per_seq, head_num_k)
+
+    compress_k_complete_kernel_new[grid](
+        k,
+        cu_new_k_token_nums,
+        compressed_k,
+        cu_seqlens_compressed,
+        batch,
+        max_chunks_per_seq,
+        head_num_k,
+        head_dim,
+        kernel_size,
+        kernel_stride,
+        BLOCK_SIZE,
+    )
+
     actual_total_chunks = cu_seqlens_compressed[-1].item()
     #   compressed_k (torch.Tensor): Compressed key tensor of shape [num_chunks, num_heads, head_dim].
     #                             Each chunk represents mean-pooled values from kernel_size consecutive tokens.
@@ -1046,19 +1122,233 @@ def test_edge_cases():
     print("Edge case tests would require more complex mock setup")
     print("Skipping for now - focus on main bugs")
 
+def test_compress_k_core_functions():
+    """Test that compress_k_core and compress_k_core_new produce identical results"""
+    print("Testing compress_k_core vs compress_k_core_new...")
+
+    import torch
+    from unittest.mock import Mock
+
+    if not torch.cuda.is_available():
+        print("CUDA not available, skipping test")
+        return
+
+    device = 'cuda:0'
+    torch.manual_seed(42)
+
+    # Test parameters
+    batch = 2
+    k_stride = 16
+    kernel_size = 32
+    kernel_stride = 16
+    max_context_length = 2048
+
+    # Create mock layer
+    layer = Mock()
+    layer.layer_id = 0
+
+    # Create mock token_to_kv_pool
+    token_to_kv_pool = Mock()
+    token_to_kv_pool.set_kv_buffer = Mock()
+
+    # Key cache dimensions
+    head_num_k = 32
+    head_dim = 128
+
+    # Test Case 1: Basic case with consistent parameters
+    print("\n--- Test Case 1: Basic case ---")
+
+    # Note: The y index in token_table[x, y] is computed as:
+    # y = offset_in_new_tokens + history_compress_k_token_nums * k_stride
+    # So we need: max(offset) + history_compress_k_token_nums * k_stride < token_table.shape[1]
+    # With new_k_token_nums=[20,20], offset goes from 0 to 19
+    # So history_compress_k_token_nums * k_stride must be < token_table_width - 20
+
+    new_k_token_nums = torch.tensor([20, 20], dtype=torch.int32, device=device)
+    cu_new_k_token_nums = torch.tensor([0, 20, 40], dtype=torch.int32, device=device)
+    history_compress_k_token_nums = torch.tensor([1, 1], dtype=torch.int32, device=device)  # y = offset + 16
+    new_compress_k_token_nums = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    cu_new_compress_k_token_nums = torch.tensor([0, 0, 0], dtype=torch.int32, device=device)
+    total_compress_k_token_nums = torch.tensor([1, 1], dtype=torch.int32, device=device)
+    cu_total_compress_k_token_nums = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+
+    total_tokens = 200
+    key_cache = torch.randn(total_tokens, head_num_k, head_dim, dtype=torch.float16, device=device)
+    token_to_kv_pool.get_key_buffer.return_value = key_cache.view(-1)
+
+    # token_table dimensions must be large enough to hold y indices
+    # y = offset + 16, offset goes 0-19, so y goes 16-35
+    token_table = torch.zeros((batch, 40), dtype=torch.int32, device=device)
+    token_table[0, :20] = torch.arange(10, 30, dtype=torch.int32, device=device)
+    token_table[1, :20] = torch.arange(50, 70, dtype=torch.int32, device=device)
+
+    # compressed_k_table dimensions must be large enough for full_compressed_k_indices
+    # y = offset + 0, offset goes 0-0, so y goes 0-0
+    compressed_k_table = torch.zeros((batch, 2), dtype=torch.int32, device=device)
+    compressed_k_table[0, 0] = 5
+    compressed_k_table[1, 1] = 15
+
+    # Test both functions
+    try:
+        result_old = compress_k_core(
+            layer, batch, k_stride, token_to_kv_pool, key_cache, token_table, compressed_k_table,
+            new_k_token_nums, cu_new_k_token_nums, history_compress_k_token_nums,
+            cu_new_compress_k_token_nums, new_compress_k_token_nums, total_compress_k_token_nums,
+            cu_total_compress_k_token_nums, kernel_size, kernel_stride, max_context_length
+        )
+
+        result_new = compress_k_core_new(
+            layer, batch, k_stride, token_to_kv_pool, key_cache, token_table, compressed_k_table,
+            new_k_token_nums, cu_new_k_token_nums, history_compress_k_token_nums,
+            cu_new_compress_k_token_nums, new_compress_k_token_nums, total_compress_k_token_nums,
+            cu_total_compress_k_token_nums, kernel_size, kernel_stride, max_context_length
+        )
+
+        # Compare results
+        if torch.equal(result_old, result_new):
+            print("✓ Test Case 1 passed")
+            case1_pass = True
+        else:
+            print("✗ Test Case 1 failed")
+            print(f"  Old shape: {result_old.shape}, New shape: {result_new.shape}")
+            print(f"  Max diff: {(result_old - result_new).abs().max().item()}")
+            case1_pass = False
+
+    except Exception as e:
+        print(f"✗ Test Case 1 failed with exception: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+    # Test Case 2: Single batch
+    print("\n--- Test Case 2: Single batch ---")
+    try:
+        batch2 = 1
+        new_k_token_nums2 = torch.tensor([30], dtype=torch.int32, device=device)
+        cu_new_k_token_nums2 = torch.tensor([0, 30], dtype=torch.int32, device=device)
+        history_compress_k_token_nums2 = torch.tensor([1], dtype=torch.int32, device=device)
+        new_compress_k_token_nums2 = torch.tensor([0], dtype=torch.int32, device=device)
+        cu_new_compress_k_token_nums2 = torch.tensor([0, 0], dtype=torch.int32, device=device)
+        total_compress_k_token_nums2 = torch.tensor([1], dtype=torch.int32, device=device)
+        cu_total_compress_k_token_nums2 = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+        total_tokens2 = 200
+        key_cache2 = torch.randn(total_tokens2, head_num_k, head_dim, dtype=torch.float16, device=device)
+        token_to_kv_pool.get_key_buffer.return_value = key_cache2.view(-1)
+
+        token_table2 = torch.zeros((1, 50), dtype=torch.int32, device=device)
+        token_table2[0, :30] = torch.arange(100, 130, dtype=torch.int32, device=device)
+
+        compressed_k_table2 = torch.zeros((1, 2), dtype=torch.int32, device=device)
+        compressed_k_table2[0, 0] = 25
+
+        result_old2 = compress_k_core(
+            layer, batch2, k_stride, token_to_kv_pool, key_cache2, token_table2, compressed_k_table2,
+            new_k_token_nums2, cu_new_k_token_nums2, history_compress_k_token_nums2,
+            cu_new_compress_k_token_nums2, new_compress_k_token_nums2, total_compress_k_token_nums2,
+            cu_total_compress_k_token_nums2, kernel_size, kernel_stride, max_context_length
+        )
+
+        result_new2 = compress_k_core_new(
+            layer, batch2, k_stride, token_to_kv_pool, key_cache2, token_table2, compressed_k_table2,
+            new_k_token_nums2, cu_new_k_token_nums2, history_compress_k_token_nums2,
+            cu_new_compress_k_token_nums2, new_compress_k_token_nums2, total_compress_k_token_nums2,
+            cu_total_compress_k_token_nums2, kernel_size, kernel_stride, max_context_length
+        )
+
+        if torch.equal(result_old2, result_new2):
+            print("✓ Test Case 2 passed")
+            case2_pass = True
+        else:
+            print("✗ Test Case 2 failed")
+            case2_pass = False
+
+    except Exception as e:
+        print(f"✗ Test Case 2 failed with exception: {e}")
+        import traceback
+        traceback.print_exc()
+        case2_pass = False
+
+    # Test Case 3: Larger history compression (y needs more space)
+    print("\n--- Test Case 3: Larger history compression ---")
+    try:
+        batch3 = 2
+        new_k_token_nums3 = torch.tensor([10, 15], dtype=torch.int32, device=device)
+        cu_new_k_token_nums3 = torch.tensor([0, 10, 25], dtype=torch.int32, device=device)
+        # With history_compress_k_token_nums=2, y = offset + 32
+        # offset goes 0-9 for seq0 and 0-14 for seq1
+        # y goes 32-41 and 32-46, so we need token_table width >= 47
+        history_compress_k_token_nums3 = torch.tensor([2, 2], dtype=torch.int32, device=device)
+        new_compress_k_token_nums3 = torch.tensor([0, 0], dtype=torch.int32, device=device)
+        cu_new_compress_k_token_nums3 = torch.tensor([0, 0, 0], dtype=torch.int32, device=device)
+        total_compress_k_token_nums3 = torch.tensor([2, 2], dtype=torch.int32, device=device)
+        cu_total_compress_k_token_nums3 = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+
+        total_tokens3 = 200
+        key_cache3 = torch.randn(total_tokens3, head_num_k, head_dim, dtype=torch.float16, device=device)
+        token_to_kv_pool.get_key_buffer.return_value = key_cache3.view(-1)
+
+        token_table3 = torch.zeros((batch3, 50), dtype=torch.int32, device=device)
+        token_table3[0, :10] = torch.arange(50, 60, dtype=torch.int32, device=device)
+        token_table3[1, :15] = torch.arange(80, 95, dtype=torch.int32, device=device)
+
+        compressed_k_table3 = torch.zeros((batch3, 4), dtype=torch.int32, device=device)
+        compressed_k_table3[0, :2] = torch.arange(5, 7, dtype=torch.int32, device=device)
+        compressed_k_table3[1, :2] = torch.arange(15, 17, dtype=torch.int32, device=device)
+
+        result_old3 = compress_k_core(
+            layer, batch3, k_stride, token_to_kv_pool, key_cache3, token_table3, compressed_k_table3,
+            new_k_token_nums3, cu_new_k_token_nums3, history_compress_k_token_nums3,
+            cu_new_compress_k_token_nums3, new_compress_k_token_nums3, total_compress_k_token_nums3,
+            cu_total_compress_k_token_nums3, kernel_size, kernel_stride, max_context_length
+        )
+
+        result_new3 = compress_k_core_new(
+            layer, batch3, k_stride, token_to_kv_pool, key_cache3, token_table3, compressed_k_table3,
+            new_k_token_nums3, cu_new_k_token_nums3, history_compress_k_token_nums3,
+            cu_new_compress_k_token_nums3, new_compress_k_token_nums3, total_compress_k_token_nums3,
+            cu_total_compress_k_token_nums3, kernel_size, kernel_stride, max_context_length
+        )
+
+        if torch.equal(result_old3, result_new3):
+            print("✓ Test Case 3 passed")
+            case3_pass = True
+        else:
+            print("✗ Test Case 3 failed")
+            case3_pass = False
+
+    except Exception as e:
+        print(f"✗ Test Case 3 failed with exception: {e}")
+        import traceback
+        traceback.print_exc()
+        case3_pass = False
+
+    all_passed = case1_pass and case2_pass and case3_pass
+    if all_passed:
+        print("\n✓ All test cases passed!")
+    else:
+        print("\n✗ Some test cases failed")
+
+    return all_passed
+
+
 if __name__ == "__main__":
     print("Running comprehensive tests for new_get_compress_k functions...")
-    
+
     # Run original test
     print("\n=== Running original compression kernel test ===")
     test_compress_k_complete_kernel()
-    
+
+    # Run new compress_k_core test
+    print("\n=== Testing compress_k_core vs compress_k_core_new ===")
+    core_test_success = test_compress_k_core_functions()
+
     # Run new tests
     print("\n=== Running new function tests ===")
     success = test_new_get_compress_k_functions()
     test_edge_cases()
-    
-    if success:
+
+    if success and core_test_success:
         print("\n✓ All tests completed successfully!")
     else:
         print("\n✗ Some tests failed - bugs detected!")
