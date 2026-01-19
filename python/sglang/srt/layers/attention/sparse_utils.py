@@ -613,11 +613,30 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
     # ==============================================================================
 
     # Use provided explicit parameters for buffer allocation
+    # max_chunks_per_seq is already the maximum possible chunks for any sequence
+    # given max_context_length, kernel_size, and kernel_stride
     max_chunks_per_seq = max(0, (max_context_length - kernel_size) // kernel_stride + 1)
-    max_total_chunks = batch * max_chunks_per_seq
 
-    # Launch fused kernel that computes k from key_cache and token_table, compresses,
-    # computes new_compressed_k_indices, and writes to key_cache
+    # Pre-allocate full_compressed_k buffer for kernel output
+    # Shape: [total_compress_k_tokens, head_num_k, head_dim]
+    total_compress_k_tokens = cu_total_compress_k_token_nums[-1].item()
+    full_compressed_k = torch.zeros(
+        total_compress_k_tokens, head_num_k, head_dim,
+        dtype=key_cache.dtype, device=key_cache.device
+    )
+
+    # ==============================================================================
+    # Launch kernel for ALL chunks (history + new)
+    # ==============================================================================
+    # Grid: (batch, max_chunks_per_seq, head_num_k)
+    # - chunk_in_seq in [0, history_compress): process HISTORY chunks
+    # - chunk_in_seq in [history_compress, total_chunks_in_seq): process NEW chunks
+    #
+    # max_chunks_per_seq is already the maximum possible chunks for any sequence,
+    # so it's sufficient for both history and new chunks.
+    #
+    # All operations are in a single kernel, CUDA graph compatible.
+
     BLOCK_SIZE = triton.next_power_of_2(head_dim)
     grid = (batch, max_chunks_per_seq, head_num_k)
 
@@ -629,6 +648,9 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
         k_stride,
         compressed_k_table,
         cu_new_compress_k_token_nums,
+        cu_total_compress_k_token_nums,
+        total_compress_k_token_nums,
+        full_compressed_k,
         batch,
         max_chunks_per_seq,
         token_table.shape[1],
@@ -640,11 +662,6 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
         BLOCK_SIZE,
     )
 
-    # Read full_compressed_k from key_cache (this is unchanged from original)
-    x = torch.repeat_interleave(torch.arange(batch, device=cu_total_compress_k_token_nums.device, dtype=torch.int32), total_compress_k_token_nums)
-    y = torch.arange(cu_total_compress_k_token_nums[-1].item(), device=cu_total_compress_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_total_compress_k_token_nums[:-1], total_compress_k_token_nums)
-    full_compressed_k_indices = compressed_k_table[x, y]
-    full_compressed_k = key_cache[full_compressed_k_indices]
     return full_compressed_k
 
 
