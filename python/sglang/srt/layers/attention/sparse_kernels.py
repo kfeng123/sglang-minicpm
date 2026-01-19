@@ -763,7 +763,7 @@ def compress_k_complete_kernel_new(
     history_compress_k_token_nums_ptr,
     k_stride,
     compressed_k_ptr,
-    cu_seqlens_compressed_ptr,
+    cu_new_compress_k_token_nums_ptr,
     batch_size,
     max_chunks_per_seq,
     token_table_cols,
@@ -772,7 +772,7 @@ def compress_k_complete_kernel_new(
     kernel_size: tl.constexpr,
     kernel_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-):
+ ):
     """
     Single-kernel implementation that fuses k computation and key compression.
 
@@ -791,7 +791,7 @@ def compress_k_complete_kernel_new(
         history_compress_k_token_nums_ptr: History compressed token nums [batch_size]
         k_stride: Stride for k computation
         compressed_k_ptr: Output compressed key tensor [max_total_chunks, head_num_k, head_dim]
-        cu_seqlens_compressed_ptr: Output cumulative chunk counts [batch_size + 1]
+        cu_new_compress_k_token_nums_ptr: Cumulative new compressed token nums [batch_size + 1]
         batch_size: Number of sequences in batch
         max_chunks_per_seq: Maximum possible chunks per sequence (conservative)
         token_table_cols: Number of columns in token_table
@@ -838,24 +838,13 @@ def compress_k_complete_kernel_new(
     k_indices = tl.load(token_table_ptr + batch_idx * token_table_cols + y).to(tl.int32)
 
     # ====================================================================
-    # PHASE 2: Compute prefix sums and global chunk index
+    # PHASE 2: Compute global chunk index
     # ====================================================================
 
-    # Compute prefix sum of chunks up to this sequence (replicated in each block)
-    chunks_before_this_seq = 0
-    for s in range(batch_idx):
-        s_cu_new_k_start = tl.load(cu_new_k_token_nums_ptr + s)
-        s_cu_new_k_end = tl.load(cu_new_k_token_nums_ptr + s + 1)
-        s_new_k_count = s_cu_new_k_end - s_cu_new_k_start
-        s_chunks = tl.maximum((s_new_k_count - kernel_size) // kernel_stride + 1, 0)
-        chunks_before_this_seq += s_chunks
+    # Use cu_new_compress_k_token_nums to get chunks before this sequence
+    chunks_before_this_seq = tl.load(cu_new_compress_k_token_nums_ptr + batch_idx)
 
     global_chunk_idx = chunks_before_this_seq + chunk_in_seq
-
-    # Update cu_seqlens_compressed (only first thread per sequence)
-    if chunk_in_seq == 0 and head_idx == 0:
-        chunks_up_to_this_seq = chunks_before_this_seq + actual_chunks_in_seq
-        tl.store(cu_seqlens_compressed_ptr + batch_idx + 1, tl.cast(chunks_up_to_this_seq, tl.int32))
 
     # ====================================================================
     # PHASE 3: Perform mean pooling compression on k

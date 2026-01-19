@@ -621,8 +621,6 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
         max_total_chunks, head_num_k, head_dim,
         dtype=key_cache.dtype, device=key_cache.device
     )
-    cu_seqlens_compressed = torch.zeros(batch + 1, dtype=torch.int32, device=key_cache.device)
-    cu_seqlens_compressed[0] = 0  # Initialize
 
     # Launch fused kernel that computes k from key_cache and token_table, then compresses
     BLOCK_SIZE = triton.next_power_of_2(head_dim)
@@ -635,7 +633,7 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
         history_compress_k_token_nums,
         k_stride,
         compressed_k,
-        cu_seqlens_compressed,
+        cu_new_compress_k_token_nums,
         batch,
         max_chunks_per_seq,
         token_table.shape[1],
@@ -646,7 +644,7 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
         BLOCK_SIZE,
     )
 
-    actual_total_chunks = cu_seqlens_compressed[-1].item()
+    actual_total_chunks = cu_new_compress_k_token_nums[-1].item()
     #   compressed_k (torch.Tensor): Compressed key tensor of shape [num_chunks, num_heads, head_dim].
     #                             Each chunk represents mean-pooled values from kernel_size consecutive tokens.
     new_compressed_k = compressed_k[:actual_total_chunks]
