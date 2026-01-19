@@ -755,15 +755,18 @@ def compress_k_complete_kernel(
         mask=tl.arange(0, BLOCK_SIZE) < head_dim
     )
 
-
 @triton.jit
 def compress_k_complete_kernel_new(
-    key_ptr,
-    cu_seqlens_ptr,
+    key_cache_ptr,
+    token_table_ptr,
+    cu_new_k_token_nums_ptr,
+    history_compress_k_token_nums_ptr,
+    k_stride,
     compressed_k_ptr,
     cu_seqlens_compressed_ptr,
     batch_size,
     max_chunks_per_seq,
+    token_table_cols,
     head_num_k: tl.constexpr,
     head_dim: tl.constexpr,
     kernel_size: tl.constexpr,
@@ -771,25 +774,27 @@ def compress_k_complete_kernel_new(
     BLOCK_SIZE: tl.constexpr,
 ):
     """
-    Complete single-kernel implementation combining chunk calculation and key compression.
+    Single-kernel implementation that fuses k computation and key compression.
 
-    This kernel performs all computations entirely within the kernel:
-    1. Computes sequence lengths and chunk counts
-    2. Computes prefix sums for output positioning
-    3. Validates chunk boundaries
-    4. Performs mean pooling compression
-    5. Updates cumulative sequence lengths
+    This kernel:
+    1. Computes k_indices from token_table using batch_idx and chunk_in_seq
+    2. Loads k from key_cache using k_indices
+    3. Performs mean pooling compression on k
 
     Grid: (batch_size, max_chunks_per_seq, head_num_k)
     Each thread processes one (batch, chunk_in_seq, head) combination.
 
     Args:
-        key_ptr: Input key tensor [total_seq_len, head_num_k, head_dim]
-        cu_seqlens_ptr: Input cumulative sequence lengths [batch_size + 1]
-        compressed_k_ptr: Output compressed key tensor [batch_size * max_chunks_per_seq, head_num_k, head_dim]
+        key_cache_ptr: Input key cache tensor [total_tokens, head_num_k, head_dim]
+        token_table_ptr: Token table [batch_size, token_table_cols]
+        cu_new_k_token_nums_ptr: Cumulative new token nums [batch_size + 1]
+        history_compress_k_token_nums_ptr: History compressed token nums [batch_size]
+        k_stride: Stride for k computation
+        compressed_k_ptr: Output compressed key tensor [max_total_chunks, head_num_k, head_dim]
         cu_seqlens_compressed_ptr: Output cumulative chunk counts [batch_size + 1]
         batch_size: Number of sequences in batch
         max_chunks_per_seq: Maximum possible chunks per sequence (conservative)
+        token_table_cols: Number of columns in token_table
         head_num_k: Number of attention heads
         head_dim: Dimension per head
         kernel_size: Tokens per chunk for compression
@@ -800,31 +805,37 @@ def compress_k_complete_kernel_new(
     chunk_in_seq = tl.program_id(1)
     head_idx = tl.program_id(2)
 
-    # ====================================================================
-    # PHASE 1: Get sequence info and validate chunk
-    # ====================================================================
-
     if batch_idx >= batch_size or head_idx >= head_num_k:
         return
 
-    seq_start = tl.load(cu_seqlens_ptr + batch_idx)
-    seq_end = tl.load(cu_seqlens_ptr + batch_idx + 1)
-    seq_len = seq_end - seq_start
+    # ====================================================================
+    # PHASE 1: Compute k_indices and validate
+    # ====================================================================
+
+    # Compute cu_new_k_token_nums for this batch
+    cu_new_k_start = tl.load(cu_new_k_token_nums_ptr + batch_idx)
+    cu_new_k_end = tl.load(cu_new_k_token_nums_ptr + batch_idx + 1)
+    new_k_count = cu_new_k_end - cu_new_k_start
 
     # Compute how many chunks this sequence actually has
-    actual_chunks_in_seq = tl.maximum((seq_len - kernel_size) // kernel_stride + 1, 0)
+    # chunks = (new_k_count - kernel_size) // kernel_stride + 1
+    actual_chunks_in_seq = tl.maximum((new_k_count - kernel_size) // kernel_stride + 1, 0)
 
     # Skip if this chunk doesn't exist for this sequence
     if chunk_in_seq >= actual_chunks_in_seq:
         return
 
-    chunk_start_pos = seq_start + chunk_in_seq * kernel_stride
-    chunk_end_pos = chunk_start_pos + kernel_size
+    # Compute y index in token_table
+    # y = chunk_in_seq * kernel_stride + history_compress * k_stride
+    history_compress = tl.load(history_compress_k_token_nums_ptr + batch_idx)
+    y = chunk_in_seq * kernel_stride + history_compress * k_stride
 
-    # Additional validation to match original implementation:
-    # Only include chunks that are fully contained within the sequence
-    if chunk_end_pos > seq_end:
+    # Validate y is within token_table bounds
+    if y >= token_table_cols:
         return
+
+    # Read k_indices from token_table: token_table[batch_idx, y]
+    k_indices = tl.load(token_table_ptr + batch_idx * token_table_cols + y).to(tl.int32)
 
     # ====================================================================
     # PHASE 2: Compute prefix sums and global chunk index
@@ -833,36 +844,42 @@ def compress_k_complete_kernel_new(
     # Compute prefix sum of chunks up to this sequence (replicated in each block)
     chunks_before_this_seq = 0
     for s in range(batch_idx):
-        s_start = tl.load(cu_seqlens_ptr + s)
-        s_end = tl.load(cu_seqlens_ptr + s + 1)
-        s_len = s_end - s_start
-        s_chunks = tl.maximum((s_len - kernel_size) // kernel_stride + 1, 0)
+        s_cu_new_k_start = tl.load(cu_new_k_token_nums_ptr + s)
+        s_cu_new_k_end = tl.load(cu_new_k_token_nums_ptr + s + 1)
+        s_new_k_count = s_cu_new_k_end - s_cu_new_k_start
+        s_chunks = tl.maximum((s_new_k_count - kernel_size) // kernel_stride + 1, 0)
         chunks_before_this_seq += s_chunks
 
     global_chunk_idx = chunks_before_this_seq + chunk_in_seq
 
     # Update cu_seqlens_compressed (only first thread per sequence)
     if chunk_in_seq == 0 and head_idx == 0:
-        # Compute cumulative chunks up to this sequence (inclusive)
         chunks_up_to_this_seq = chunks_before_this_seq + actual_chunks_in_seq
         tl.store(cu_seqlens_compressed_ptr + batch_idx + 1, tl.cast(chunks_up_to_this_seq, tl.int32))
 
     # ====================================================================
-    # PHASE 3: Perform mean pooling compression
+    # PHASE 3: Perform mean pooling compression on k
     # ====================================================================
 
     # Accumulate over all tokens in this chunk
     acc = tl.zeros([head_dim], dtype=tl.float32)
 
     for token_offset in range(kernel_size):
-        token_pos = chunk_start_pos + token_offset
+        # Compute k_indices for this token
+        token_y = (chunk_in_seq * kernel_stride + token_offset) + history_compress * k_stride
 
-        # Compute key memory offset: token_pos * head_num_k * head_dim + head_idx * head_dim
-        key_base_offset = token_pos * head_num_k * head_dim + head_idx * head_dim
+        # Read k_indices from token_table
+        if token_y < token_table_cols:
+            token_k_indices = tl.load(token_table_ptr + batch_idx * token_table_cols + token_y).to(tl.int32)
+        else:
+            token_k_indices = 0
+
+        # Load k from key_cache: key_cache[token_k_indices, head_idx, :]
+        key_base_offset = token_k_indices * head_num_k * head_dim + head_idx * head_dim
 
         # Vectorized load of head_dim values
         x = tl.load(
-            key_ptr + key_base_offset + tl.arange(0, BLOCK_SIZE),
+            key_cache_ptr + key_base_offset + tl.arange(0, BLOCK_SIZE),
             mask=tl.arange(0, BLOCK_SIZE) < head_dim,
             other=0.0
         ).to(tl.float32)
@@ -876,11 +893,10 @@ def compress_k_complete_kernel_new(
     # PHASE 4: Store compressed result
     # ====================================================================
 
-    # Store compressed key at global position: global_chunk_idx * head_num_k * head_dim + head_idx * head_dim
+    # Store compressed key at global position
     out_offset = global_chunk_idx * head_num_k * head_dim + head_idx * head_dim
     tl.store(
         compressed_k_ptr + out_offset + tl.arange(0, BLOCK_SIZE),
         acc,
         mask=tl.arange(0, BLOCK_SIZE) < head_dim
     )
-
