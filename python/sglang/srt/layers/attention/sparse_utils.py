@@ -616,13 +616,8 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
     max_chunks_per_seq = max(0, (max_context_length - kernel_size) // kernel_stride + 1)
     max_total_chunks = batch * max_chunks_per_seq
 
-    # Allocate maximum possible output buffers
-    compressed_k = torch.zeros(
-        max_total_chunks, head_num_k, head_dim,
-        dtype=key_cache.dtype, device=key_cache.device
-    )
-
-    # Launch fused kernel that computes k from key_cache and token_table, then compresses
+    # Launch fused kernel that computes k from key_cache and token_table, compresses,
+    # computes new_compressed_k_indices, and writes to key_cache
     BLOCK_SIZE = triton.next_power_of_2(head_dim)
     grid = (batch, max_chunks_per_seq, head_num_k)
 
@@ -632,11 +627,12 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
         cu_new_k_token_nums,
         history_compress_k_token_nums,
         k_stride,
-        compressed_k,
+        compressed_k_table,
         cu_new_compress_k_token_nums,
         batch,
         max_chunks_per_seq,
         token_table.shape[1],
+        compressed_k_table.shape[1],
         head_num_k,
         head_dim,
         kernel_size,
@@ -644,26 +640,7 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
         BLOCK_SIZE,
     )
 
-    actual_total_chunks = cu_new_compress_k_token_nums[-1].item()
-    #   compressed_k (torch.Tensor): Compressed key tensor of shape [num_chunks, num_heads, head_dim].
-    #                             Each chunk represents mean-pooled values from kernel_size consecutive tokens.
-    new_compressed_k = compressed_k[:actual_total_chunks]
-
-
-    x = torch.repeat_interleave(torch.arange(batch, device=cu_new_compress_k_token_nums.device, dtype=torch.int32), new_compress_k_token_nums)
-    y = torch.arange(cu_new_compress_k_token_nums[-1].item(), device=cu_new_compress_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_new_compress_k_token_nums[:-1], new_compress_k_token_nums) + torch.repeat_interleave(history_compress_k_token_nums, new_compress_k_token_nums)
-    new_compressed_k_indices = compressed_k_table[x, y]
-
-
-    key_cache[new_compressed_k_indices] = new_compressed_k
-
-    # full_compressed_k_indices semantic:
-    # if batch == 1
-    # full_compressed_k_indices = compressed_k_table[:total_compress_k_token_num]
-    # in general, it can be computed as:
-    # full_compressed_k_indices = torch.zeros([cu_total_compress_k_token_nums[-1]])
-    #for i in range(batch):
-    #     full_compressed_k_indices[cu_total_compress_k_token_nums[i]:cu_total_compress_k_token_nums[i+1]] = compressed_k_table[i, :total_compress_k_token_nums[i]]
+    # Read full_compressed_k from key_cache (this is unchanged from original)
     x = torch.repeat_interleave(torch.arange(batch, device=cu_total_compress_k_token_nums.device, dtype=torch.int32), total_compress_k_token_nums)
     y = torch.arange(cu_total_compress_k_token_nums[-1].item(), device=cu_total_compress_k_token_nums.device, dtype=torch.int32) - torch.repeat_interleave(cu_total_compress_k_token_nums[:-1], total_compress_k_token_nums)
     full_compressed_k_indices = compressed_k_table[x, y]
