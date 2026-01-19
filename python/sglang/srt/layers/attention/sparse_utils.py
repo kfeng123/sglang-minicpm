@@ -575,7 +575,7 @@ def compress_k_core(layer, batch, k_stride, token_to_kv_pool, key_cache, token_t
         kernel_stride,
         BLOCK_SIZE,
     )
-    
+
     actual_total_chunks = cu_seqlens_compressed[-1].item()
     #   compressed_k (torch.Tensor): Compressed key tensor of shape [num_chunks, num_heads, head_dim].
     #                             Each chunk represents mean-pooled values from kernel_size consecutive tokens.
@@ -657,7 +657,7 @@ def compress_k_core_new(layer, batch, k_stride, token_to_kv_pool, key_cache, tok
     new_compressed_k_indices = compressed_k_table[x, y]
 
 
-    token_to_kv_pool.set_kv_buffer(layer, new_compressed_k_indices, new_compressed_k, new_compressed_k, None, None)
+    key_cache[new_compressed_k_indices] = new_compressed_k
 
     # full_compressed_k_indices semantic:
     # if batch == 1
